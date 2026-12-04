@@ -18,7 +18,8 @@
 //	{
 //	  "logs_deleted": 12,
 //	  "packages_deleted": 3,
-//	  "objects_deleted": 3,
+//	  "objects_deleted": 3,   // 确认已从对象存储删除的文件数
+//	  "objects_missing": 1,   // 桶里本来就没有的文件数(不是删除失败)
 //	  "failed_objects": [{"file_path": "code_packages/x.zip", "error": "..."}]
 //	}
 package codeDeploy
@@ -100,40 +101,23 @@ func ClearDeployData(c *gin.Context) {
 }
 
 // parseCleanupRange 解析清除时间范围,统一成 [start, end) 区间
-// 结束日期只给到天时,自动补到次日 0 点(含当天)
+// 和日志列表的日期筛选共用 parseRangeStart/parseRangeEnd(见 time_range.go),
+// 保证"页面筛出来的"和"清除掉的"是同一批数据
 func parseCleanupRange(startStr, endStr string) (time.Time, time.Time, error) {
-	startStr = strings.TrimSpace(startStr)
-	endStr = strings.TrimSpace(endStr)
-	if startStr == "" || endStr == "" {
+	if strings.TrimSpace(startStr) == "" || strings.TrimSpace(endStr) == "" {
 		return time.Time{}, time.Time{}, errors.New("请选择清除的时间范围")
 	}
 
-	rangeStart, err := parseCleanupTime(startStr, false)
-	if err != nil {
+	rangeStart, ok := parseRangeStart(startStr)
+	if !ok {
 		return time.Time{}, time.Time{}, errors.New("开始日期格式错误")
 	}
-	rangeEnd, err := parseCleanupTime(endStr, true)
-	if err != nil {
+	rangeEnd, ok := parseRangeEnd(endStr)
+	if !ok {
 		return time.Time{}, time.Time{}, errors.New("结束日期格式错误")
 	}
 	if !rangeStart.Before(rangeEnd) {
 		return time.Time{}, time.Time{}, errors.New("开始日期必须早于结束日期")
 	}
 	return rangeStart, rangeEnd, nil
-}
-
-// parseCleanupTime 解析单个时间点
-// 只给到天(yyyy-MM-dd)时按本地时区解析,避免 UTC 偏移把当天早上 8 小时切掉
-func parseCleanupTime(s string, isEnd bool) (time.Time, error) {
-	if t, err := time.ParseInLocation("2006-01-02", s, time.Local); err == nil {
-		if isEnd {
-			t = t.AddDate(0, 0, 1)
-		}
-		return t, nil
-	}
-	t, err := time.Parse(time.RFC3339, s)
-	if err != nil {
-		return time.Time{}, err
-	}
-	return t, nil
 }

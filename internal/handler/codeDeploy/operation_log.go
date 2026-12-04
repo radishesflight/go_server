@@ -60,20 +60,13 @@ func ListOperationLogs(c *gin.Context) {
 		// 包名(target_name) + 用户名(username) 模糊匹配
 		db = db.Where("target_name LIKE ? OR username LIKE ?", like, like)
 	}
-	if startStr != "" {
-		if t, err := time.Parse(time.RFC3339, startStr); err == nil {
-			db = db.Where("created_at >= ?", t)
-		} else if t, err := time.Parse("2006-01-02", startStr); err == nil {
-			db = db.Where("created_at >= ?", t)
-		}
+	// 时间范围与"一键清除部署数据"共用同一套解析(见 time_range.go),
+	// 保证页面筛出来的数据就是清除时删掉的那一批。
+	if t, ok := parseRangeStart(startStr); ok {
+		db = db.Where("created_at >= ?", t)
 	}
-	if endStr != "" {
-		if t, err := time.Parse(time.RFC3339, endStr); err == nil {
-			db = db.Where("created_at < ?", t)
-		} else if t, err := time.Parse("2006-01-02", endStr); err == nil {
-			// 截止日期加一天(包含 end 当天)
-			db = db.Where("created_at < ?", t.AddDate(0, 0, 1))
-		}
+	if t, ok := parseRangeEnd(endStr); ok {
+		db = db.Where("created_at < ?", t)
 	}
 
 	var total int64

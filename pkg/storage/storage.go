@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"net/url"
 	"strings"
 	"time"
@@ -37,6 +38,7 @@ var (
 	ErrUploadPut     = errors.New("对象存储上传失败")
 	ErrUploadRead    = errors.New("对象存储文件读取失败")
 	ErrObjectDelete  = errors.New("对象存储删除失败")
+	ErrObjectStat    = errors.New("对象存储文件状态查询失败")
 	ErrPresign       = errors.New("对象存储签名链接生成失败")
 )
 
@@ -46,6 +48,13 @@ type Uploader interface {
 	Upload(ctx context.Context, objectKey string, reader io.Reader, size int64, contentType string) (string, error)
 	// Delete 删一个 object(objectKey 允许带或不带 prefix)
 	Delete(ctx context.Context, objectKey string) error
+	// Exists 判断 object 是否真实存在
+	//
+	// 用途:删除前确认目标文件在不在。
+	// S3/COS 的 DeleteObject 对不存在的 key 也返回成功,
+	// 只看 Delete 的返回值分不清"文件真删掉了"和"文件本来就不在 / key 写错",
+	// 会出现"接口报告删除成功、线上文件还在"的假象。
+	Exists(ctx context.Context, objectKey string) (bool, error)
 	// PresignGet 生成 GET 签名 URL(expires 内有效)
 	//   forceDownload=true 时带 Content-Disposition: attachment(浏览器直接下载)
 	PresignGet(ctx context.Context, objectKey string, expires time.Duration, forceDownload bool) (string, error)
@@ -100,7 +109,8 @@ func New(cfg config.StorageConfig) (Uploader, error) {
 
 // inferRegion 从 endpoint 推断 region
 // 例:oss-cn-chengdu.aliyuncs.com → "oss-cn-chengdu" / cos.ap-guangzhou.myqcloud.com → "cos.ap-guangzhou"
-//   注意:MinIO 自建通常是单个 region(可省略,这里 fallback 到 "us-east-1")
+//
+//	注意:MinIO 自建通常是单个 region(可省略,这里 fallback 到 "us-east-1")
 func inferRegion(endpoint string) string {
 	host := endpoint
 	if i := strings.Index(host, ":"); i >= 0 {
@@ -171,6 +181,23 @@ func (u *uploader) Delete(ctx context.Context, objectKey string) error {
 		return fmt.Errorf("%w: %v", ErrObjectDelete, err)
 	}
 	return nil
+}
+
+// Exists 查对象是否真实存在
+func (u *uploader) Exists(ctx context.Context, objectKey string) (bool, error) {
+	if objectKey == "" {
+		return false, nil
+	}
+	_, err := u.client.StatObject(ctx, u.cfg.Bucket, objectKey, minio.StatObjectOptions{})
+	if err == nil {
+		return true, nil
+	}
+	resp := minio.ToErrorResponse(err)
+	// 桶里没有这个 key:不算错误,当作"不存在"
+	if resp.Code == "NoSuchKey" || resp.StatusCode == http.StatusNotFound {
+		return false, nil
+	}
+	return false, fmt.Errorf("%w: %v", ErrObjectStat, err)
 }
 
 func (u *uploader) PresignGet(ctx context.Context, objectKey string, expires time.Duration, forceDownload bool) (string, error) {

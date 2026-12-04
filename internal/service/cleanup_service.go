@@ -13,6 +13,9 @@
 // 删除顺序:先删对象存储文件,再删 DB 行。
 // 文件删失败时保留该行 —— 避免"DB 没了但文件还在"的孤儿,
 // 失败明细回传前端,由人工决定是否重试。
+//
+// 对象文件删除会做前后校验(S3/COS 删不存在的 key 也返回成功):
+// 删前查不到 = 文件本来就不在(不算失败),删后还在 = 删除失败(保留 DB 行)。
 package service
 
 import (
@@ -50,7 +53,8 @@ type CleanupFailure struct {
 type CleanupResult struct {
 	LogsDeleted     int              `json:"logs_deleted"`     // 删除的部署日志条数
 	PackagesDeleted int              `json:"packages_deleted"` // 删除的代码包记录数
-	ObjectsDeleted  int              `json:"objects_deleted"`  // 删除的对象存储文件数
+	ObjectsDeleted  int              `json:"objects_deleted"`  // 确认已从对象存储删除的文件数
+	ObjectsMissing  int              `json:"objects_missing"`  // 桶里本来就没有的文件数(不是删除失败)
 	FailedObjects   []CleanupFailure `json:"failed_objects"`   // 删除失败的文件(对应 DB 行已保留)
 }
 
@@ -108,10 +112,13 @@ func (s *DeployCleanupService) clearPackages(start, end time.Time, result *Clean
 		return ErrCleanupPackages
 	}
 
+	ctx := context.Background()
 	deletedIDs := make([]uint, 0, len(pkgs))
+	handledKeys := make(map[string]bool, len(pkgs)) // 多个包指向同一个文件时只删一次
 	for _, pkg := range pkgs {
-		if pkg.FilePath != "" {
-			if err := deletePackageObject(pkg.FilePath); err != nil {
+		if pkg.FilePath != "" && !handledKeys[pkg.FilePath] {
+			deleted, missing, err := deletePackageObject(ctx, pkg.FilePath)
+			if err != nil {
 				result.FailedObjects = append(result.FailedObjects, CleanupFailure{
 					FilePath: pkg.FilePath,
 					Error:    err.Error(),
@@ -123,7 +130,13 @@ func (s *DeployCleanupService) clearPackages(start, end time.Time, result *Clean
 				)
 				continue // 文件还在,DB 行保留,方便重试
 			}
-			result.ObjectsDeleted++
+			handledKeys[pkg.FilePath] = true
+			switch {
+			case deleted:
+				result.ObjectsDeleted++
+			case missing:
+				result.ObjectsMissing++
+			}
 		}
 		deletedIDs = append(deletedIDs, pkg.ID)
 	}
@@ -142,11 +155,39 @@ func (s *DeployCleanupService) clearPackages(start, end time.Time, result *Clean
 	return nil
 }
 
-// deletePackageObject 删对象存储里的一个数据包文件
-func deletePackageObject(filePath string) error {
+// deletePackageObject 删对象存储里的一个数据包文件,并确认确实删掉了
+//
+// 删除前后各 Stat 一次的原因:
+// S3/COS 的 DeleteObject 对不存在的 key 同样返回成功,只看返回值分不清
+// "文件真删掉了" 和 "文件本来就不在 / key 与线上不一致",
+// 会出现"接口报告删除成功、线上文件还在"的假成功。
+//
+//   - 删前查不到 → 文件本来就不在(不是删除失败),DB 行照删
+//   - 删后还在   → 视为删除失败,DB 行保留,方便人工重试
+func deletePackageObject(ctx context.Context, filePath string) (deleted bool, missing bool, err error) {
 	uploader := Uploader()
 	if uploader == nil {
-		return ErrUploadOSSNotConfig
+		return false, false, ErrUploadOSSNotConfig
 	}
-	return uploader.Delete(context.Background(), filePath)
+
+	exists, err := uploader.Exists(ctx, filePath)
+	if err != nil {
+		return false, false, err
+	}
+	if !exists {
+		return false, true, nil
+	}
+
+	if err := uploader.Delete(ctx, filePath); err != nil {
+		return false, false, err
+	}
+
+	stillExists, err := uploader.Exists(ctx, filePath)
+	if err != nil {
+		return false, false, err
+	}
+	if stillExists {
+		return false, false, errors.New("删除后对象仍存在")
+	}
+	return true, false, nil
 }
